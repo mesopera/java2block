@@ -7,15 +7,11 @@ visual control-flow diagram (PNG/SVG) using FLEX, Bison, and Graphviz.
 
 ## Dependencies
 
-Install on Ubuntu/Debian:
+For Linux:
 
     sudo apt-get install flex bison gcc graphviz
 
-macOS (Homebrew):
-
-    brew install flex bison gcc graphviz
-
-Windows: use WSL then run the Ubuntu commands above.
+For Windows use WSL then run the linux commands above. For Mac use brew install
 
 ---
 
@@ -107,20 +103,3 @@ Blocks are rectangles containing their TAC instructions.
 
 Removes generated C files, binary, and output files.
 
----
-
-## File Structure
-
-    java2blocks/
-    ├── src/
-    │   ├── lexer.l       FLEX lexer
-    │   ├── parser.y      Bison parser + TAC emission + main()
-    │   ├── tac.h / tac.c TAC instruction list + emit functions
-    │   ├── blocks.h / blocks.c  Leader detection + partitioning + edge tracking
-    │   └── dot.h / dot.c DOT file generation + Graphviz rendering
-    ├── tests/
-    │   ├── input/        Java test files
-    │   └── expected/     Golden TAC output files
-    ├── output/           Generated at runtime (gitignored)
-    ├── Makefile
-    └── README.md
