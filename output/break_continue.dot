@@ -1,0 +1,31 @@
+digraph CFG {
+    graph [fontname="Courier", rankdir=TB, splines=ortho];
+    node  [fontname="Courier", fontsize=11, shape=rectangle, style=filled];
+    edge  [fontname="Arial",   fontsize=10];
+
+    B1 [label="{B1|  1: i = 0\l  2: sum = 0\l}", shape=record, fillcolor="#D5E8F0", peripheries=1];
+    B2 [label="{B2|  3: L1:\l  4: if i \< 10 goto L3\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B3 [label="{B3|  5: goto L2\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B4 [label="{B4|  6: L3:\l  7: if i == 5 goto L4\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B5 [label="{B5|  8: goto L5\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B6 [label="{B6|  9: L4:\l 10: goto L2\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B7 [label="{B7| 11: L5:\l 12: if i == 3 goto L6\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B8 [label="{B8| 13: goto L7\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B9 [label="{B9| 14: L6:\l 15: t1 = i + 1\l 16: i = t1\l 17: goto L1\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B10 [label="{B10| 18: L7:\l 19: t2 = sum + i\l 20: sum = t2\l 21: t3 = i + 1\l 22: i = t3\l 23: goto L1\l}", shape=record, fillcolor="#FFFFFF", peripheries=1];
+    B11 [label="{B11| 24: L2:\l}", shape=record, fillcolor="#F8CECC", peripheries=2];
+
+    B1 -> B2 [label="", color="#333333", fontcolor="#333333"];
+    B2 -> B4 [label="True", color="#00AA00", fontcolor="#00AA00"];
+    B2 -> B3 [label="False", color="#CC0000", fontcolor="#CC0000"];
+    B3 -> B11 [label="", color="#333333", fontcolor="#333333"];
+    B4 -> B6 [label="True", color="#00AA00", fontcolor="#00AA00"];
+    B4 -> B5 [label="False", color="#CC0000", fontcolor="#CC0000"];
+    B5 -> B7 [label="", color="#333333", fontcolor="#333333"];
+    B6 -> B11 [label="", color="#333333", fontcolor="#333333"];
+    B7 -> B9 [label="True", color="#00AA00", fontcolor="#00AA00"];
+    B7 -> B8 [label="False", color="#CC0000", fontcolor="#CC0000"];
+    B8 -> B10 [label="", color="#333333", fontcolor="#333333"];
+    B9 -> B2 [label="", color="#333333", fontcolor="#333333"];
+    B10 -> B2 [label="", color="#333333", fontcolor="#333333"];
+}
