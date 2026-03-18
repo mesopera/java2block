@@ -16,8 +16,8 @@ static void escape(char *dst, const char *src, int dstsz) {
 }
 
 static void write_instr_line(FILE *f, const TACInstr *i) {
-    char buf[256];
-    char tmp[256];
+    char buf[512];
+    char tmp[512];
 
     if (strcmp(i->op, "label") == 0) {
         snprintf(tmp, sizeof(tmp), "%s:", i->arg1);

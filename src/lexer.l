@@ -5,11 +5,12 @@
 #include "tac.h"
 #include "y.tab.h"
 
-int yylineno = 1;
 void yyerror(const char *s);
 %}
 
 %option noyywrap
+%option yylineno
+%option yylineno
 
 DIGIT   [0-9]
 ALPHA   [a-zA-Z_]

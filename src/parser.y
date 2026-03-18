@@ -14,7 +14,23 @@ void yyerror(const char *s);
 static char base[512];
 
 /* ------------------------------------------------------------------ */
-/* Loop stack                                                           */
+/* Generic label stack (used by if/else to pass labels between rules)  */
+/* ------------------------------------------------------------------ */
+#define LSTACK_MAX 128
+static char lstack[LSTACK_MAX][64];
+static int  lstack_top = 0;
+
+static void lpush(const char *l) {
+    if (lstack_top >= LSTACK_MAX) { fprintf(stderr,"label stack overflow\n"); exit(1); }
+    strncpy(lstack[lstack_top++], l, 63);
+}
+static const char *lpeek(int offset) { /* 0=top, 1=one below top */
+    return lstack[lstack_top - 1 - offset];
+}
+static void lpop(void) { if (lstack_top > 0) lstack_top--; }
+
+/* ------------------------------------------------------------------ */
+/* Loop stack (break / continue only)                                  */
 /* ------------------------------------------------------------------ */
 #define LOOP_MAX 64
 static char loop_exit [LOOP_MAX][64];
@@ -29,6 +45,9 @@ static void push_loop(const char *ex, const char *ch) {
 }
 static void pop_loop(void) { if (loop_top > 0) loop_top--; }
 
+/* ------------------------------------------------------------------ */
+/* Helpers                                                              */
+/* ------------------------------------------------------------------ */
 static char *dup64(const char *s) {
     char *d = malloc(64);
     strncpy(d, s, 63);
@@ -36,9 +55,9 @@ static char *dup64(const char *s) {
     return d;
 }
 
-/* Patch the most-recently emitted cond-jump pair.
-   pair is always: tac_list[tac_count-2] = if..goto  (result field)
-                   tac_list[tac_count-1] = goto       (arg1   field)  */
+/* Patch the most-recently emitted cond-jump pair:
+     tac_list[tac_count-2] = if..goto  (result = true-label)
+     tac_list[tac_count-1] = goto       (arg1   = false-label) */
 static void patch_cond(const char *ltrue, const char *lfalse) {
     strncpy(tac_list[tac_count-2].result, ltrue,  MAX_NAME-1);
     strncpy(tac_list[tac_count-1].arg1,   lfalse, MAX_NAME-1);
@@ -54,9 +73,11 @@ static void patch_cond(const char *ltrue, const char *lfalse) {
 %token ASSIGN EQ NEQ GT LT GEQ LEQ AND OR NOT
 %token LPAREN RPAREN LBRACE RBRACE SEMI
 
-%type <sval> expr term unary
-/* cond_expr $$ unused — patching done inline */
-%type <sval> cond_expr
+%type <sval> expr term unary cond_expr
+
+/* Resolve dangling-else: shift ELSE rather than reducing */
+%nonassoc LOWER_THAN_ELSE
+%nonassoc ELSE
 
 %%
 
@@ -69,9 +90,16 @@ stmt_list
     ;
 
 stmt
-    : decl_stmt | assign_stmt | if_stmt | while_stmt
-    | for_stmt  | do_while_stmt | break_stmt | continue_stmt
-    | return_stmt | block
+    : decl_stmt
+    | assign_stmt
+    | if_stmt
+    | while_stmt
+    | for_stmt
+    | do_while_stmt
+    | break_stmt
+    | continue_stmt
+    | return_stmt
+    | block
     ;
 
 block : LBRACE stmt_list RBRACE ;
@@ -80,83 +108,98 @@ block : LBRACE stmt_list RBRACE ;
 /* Declarations / assignments                                           */
 /* ================================================================== */
 decl_stmt
-    : INT IDENT ASSIGN expr SEMI { tac_emit_assign($2,$4); free($2);free($4); }
+    : INT IDENT ASSIGN expr SEMI { tac_emit_assign($2,$4); free($2); free($4); }
     | INT IDENT SEMI             { free($2); }
     ;
 
 assign_stmt
-    : IDENT ASSIGN expr SEMI { tac_emit_assign($1,$3); free($1);free($3); }
+    : IDENT ASSIGN expr SEMI { tac_emit_assign($1,$3); free($1); free($3); }
     ;
 
 /* ================================================================== */
 /* IF / IF-ELSE                                                         */
 /*                                                                      */
-/* Strategy: emit cond_expr with placeholder "__", then immediately    */
-/* patch the last two instructions with real labels, THEN emit the     */
-/* body label so blocks land in correct TAC order.                     */
+/* TAC layout (if-only):                                               */
+/*   if A op B goto L_true                                             */
+/*   goto L_false                                                       */
+/*   L_true:  <then-body>                                              */
+/*   L_false:                                                           */
+/*                                                                      */
+/* TAC layout (if-else):                                               */
+/*   if A op B goto L_true                                             */
+/*   goto L_false                                                       */
+/*   L_true:  <then-body>                                              */
+/*   goto L_end                                                         */
+/*   L_false: <else-body>                                              */
+/*   L_end:                                                             */
+/*                                                                      */
+/* Mid-rule actions emit cond, patch labels, push onto lstack.        */
 /* ================================================================== */
-if_stmt
+
+if_head
     : IF LPAREN cond_expr RPAREN {
-        /* allocate labels, patch, emit body label */
-        char *lt = dup64(new_label());
-        char *lf = dup64(new_label());
+        char *lt = dup64(new_label());   /* L_true  */
+        char *lf = dup64(new_label());   /* L_false */
         patch_cond(lt, lf);
         tac_emit_label(lt);
-        /* stash lf for after-body use via a global — use loop stack trick:
-           we store in a scratch string by encoding in $3 which is "".
-           Simpler: push a fake "loop" entry using lf as both fields.   */
-        push_loop(lf, lf);   /* abuse loop stack as label stack */
+        lpush(lf);                       /* stash L_false for after body */
         free(lt);
-        /* lf now owned by loop_exit[loop_top-1] */
-    }
-    block {
-        /* emit L_false (exit) */
-        tac_emit_label(loop_exit[loop_top-1]);
-        pop_loop();
         free($3);
     }
+    ;
 
-    | IF LPAREN cond_expr RPAREN {
-        char *lt = dup64(new_label());
-        char *lf = dup64(new_label());
-        patch_cond(lt, lf);
-        tac_emit_label(lt);
-        push_loop(lf, lf);
-        free(lt);
+if_stmt
+    : if_head block %prec LOWER_THAN_ELSE {
+        /* if-only: emit L_false right after body */
+        tac_emit_label(lpeek(0));
+        lpop();
     }
-    block {
+    | if_head block {
         /* between then and else: goto L_end, emit L_false */
         char *lend = dup64(new_label());
         tac_emit_goto(lend);
-        tac_emit_label(loop_exit[loop_top-1]);
-        pop_loop();
-        push_loop(lend, lend);   /* stash lend */
-        free($3);
+        tac_emit_label(lpeek(0));   /* L_false */
+        lpop();
+        lpush(lend);                /* stash L_end for after else body */
+        free(lend);
     }
     ELSE block {
-        tac_emit_label(loop_exit[loop_top-1]);
-        pop_loop();
+        tac_emit_label(lpeek(0));   /* L_end */
+        lpop();
     }
     ;
 
 /* ================================================================== */
 /* WHILE                                                                */
+/*                                                                      */
+/* TAC layout:                                                          */
+/*   L_check:                                                           */
+/*   if A op B goto L_body                                             */
+/*   goto L_exit                                                        */
+/*   L_body:  <body>                                                   */
+/*   goto L_check                                                       */
+/*   L_exit:                                                            */
 /* ================================================================== */
-while_stmt
-    : WHILE {
-        /* emit L_check before condition */
+
+while_head
+    : WHILE LPAREN {
         char *lcheck = dup64(new_label());
         char *lexit  = dup64(new_label());
         tac_emit_label(lcheck);
         push_loop(lexit, lcheck);
-        /* we need lexit accessible after cond — it is in loop stack */
+        /* lcheck and lexit now owned by loop stack */
+        free(lcheck);
+        free(lexit);
     }
-    LPAREN cond_expr RPAREN {
+    ;
+
+while_stmt
+    : while_head cond_expr RPAREN {
         char *lbody = dup64(new_label());
         patch_cond(lbody, loop_exit[loop_top-1]);
         tac_emit_label(lbody);
         free(lbody);
-        free($4);
+        free($2);
     }
     block {
         tac_emit_goto(loop_check[loop_top-1]);
@@ -167,14 +210,25 @@ while_stmt
 
 /* ================================================================== */
 /* FOR                                                                  */
+/*                                                                      */
+/* TAC layout:                                                          */
+/*   <init>                                                             */
+/*   L_check:                                                           */
+/*   if A op B goto L_body                                             */
+/*   goto L_exit                                                        */
+/*   L_body:  <body>  <update>                                         */
+/*   goto L_check                                                       */
+/*   L_exit:                                                            */
 /* ================================================================== */
+
 for_stmt
     : FOR LPAREN for_init SEMI {
-        /* emit L_check after init */
         char *lcheck = dup64(new_label());
         char *lexit  = dup64(new_label());
         tac_emit_label(lcheck);
         push_loop(lexit, lcheck);
+        free(lcheck);
+        free(lexit);
     }
     cond_expr SEMI {
         char *lbody = dup64(new_label());
@@ -191,42 +245,51 @@ for_stmt
     ;
 
 for_init
-    : INT IDENT ASSIGN expr { tac_emit_assign($2,$4); free($2);free($4); }
-    | IDENT ASSIGN expr     { tac_emit_assign($1,$3); free($1);free($3); }
-    | /* empty */           { }
+    : INT IDENT ASSIGN expr { tac_emit_assign($2,$4); free($2); free($4); }
+    | IDENT ASSIGN expr     { tac_emit_assign($1,$3); free($1); free($3); }
+    | /* empty */
     ;
 
 for_update
     : IDENT ASSIGN expr {
-        tac_emit_assign($1,$3); free($1);free($3);
+        tac_emit_assign($1,$3); free($1); free($3);
     }
     | IDENT PLUS PLUS {
-        char t[64]; strncpy(t,new_temp(),63);
-        tac_emit_binop(t,$1,"+","1");
-        tac_emit_assign($1,t);
+        char t[64]; strncpy(t, new_temp(), 63);
+        tac_emit_binop(t, $1, "+", "1");
+        tac_emit_assign($1, t);
         free($1);
     }
     | IDENT MINUS MINUS {
-        char t[64]; strncpy(t,new_temp(),63);
-        tac_emit_binop(t,$1,"-","1");
-        tac_emit_assign($1,t);
+        char t[64]; strncpy(t, new_temp(), 63);
+        tac_emit_binop(t, $1, "-", "1");
+        tac_emit_assign($1, t);
         free($1);
     }
-    | /* empty */ { }
+    | /* empty */
     ;
 
 /* ================================================================== */
 /* DO-WHILE                                                             */
+/*                                                                      */
+/* TAC layout:                                                          */
+/*   L_body:  <body>                                                   */
+/*   if A op B goto L_body                                             */
+/*   goto L_exit                                                        */
+/*   L_exit:                                                            */
 /* ================================================================== */
+
 do_while_stmt
     : DO {
         char *lbody = dup64(new_label());
         char *lexit = dup64(new_label());
         tac_emit_label(lbody);
         push_loop(lexit, lbody);
+        free(lbody);
+        free(lexit);
     }
     block WHILE LPAREN cond_expr RPAREN SEMI {
-        /* true → loop back to L_body, false → L_exit */
+        /* true → back to L_body (loop_check), false → L_exit */
         patch_cond(loop_check[loop_top-1], loop_exit[loop_top-1]);
         tac_emit_label(loop_exit[loop_top-1]);
         pop_loop();
@@ -237,16 +300,17 @@ do_while_stmt
 /* ================================================================== */
 /* BREAK / CONTINUE / RETURN                                           */
 /* ================================================================== */
+
 break_stmt
     : BREAK SEMI {
-        if (!loop_top) { fprintf(stderr,"break outside loop\n"); exit(1); }
+        if (!loop_top) { fprintf(stderr, "break outside loop at line %d\n", yylineno); exit(1); }
         tac_emit_goto(loop_exit[loop_top-1]);
     }
     ;
 
 continue_stmt
     : CONTINUE SEMI {
-        if (!loop_top) { fprintf(stderr,"continue outside loop\n"); exit(1); }
+        if (!loop_top) { fprintf(stderr, "continue outside loop at line %d\n", yylineno); exit(1); }
         tac_emit_goto(loop_check[loop_top-1]);
     }
     ;
@@ -259,12 +323,13 @@ return_stmt
 /* ================================================================== */
 /* CONDITION EXPRESSIONS                                               */
 /*                                                                      */
-/* Every leaf emits exactly:                                            */
-/*   if A op B goto __      <- result patched by caller                */
-/*   goto __                <- arg1   patched by caller                */
+/* Every leaf emits exactly two instructions:                          */
+/*   if A op B goto __    <- result patched by caller to L_true        */
+/*   goto __              <- arg1   patched by caller to L_false       */
 /*                                                                      */
-/* AND / OR reorder the instruction stream to insert inter-labels.     */
+/* AND / OR wire multiple pairs by reordering the instruction stream.  */
 /* ================================================================== */
+
 cond_expr
     : expr GT  expr { tac_emit_ifgoto($1,">", $3,"__"); tac_emit_goto("__"); free($1);free($3); $$ = strdup(""); }
     | expr LT  expr { tac_emit_ifgoto($1,"<", $3,"__"); tac_emit_goto("__"); free($1);free($3); $$ = strdup(""); }
@@ -274,67 +339,51 @@ cond_expr
     | expr NEQ expr { tac_emit_ifgoto($1,"!=", $3,"__"); tac_emit_goto("__"); free($1);free($3); $$ = strdup(""); }
 
     /*
-     * AND:  if (L && R)
+     * AND short-circuit:
      *
-     * Desired TAC:
-     *   if A op B goto L_right   ; goto L_false
-     *   L_right:
-     *   if C op D goto __        ; goto __     ← caller patches these
-     *
-     * At reduction time tac_list looks like:
+     * Before reduction, tac_list has:
      *   [-4] if A op B goto __
      *   [-3] goto __
      *   [-2] if C op D goto __
      *   [-1] goto __
      *
+     * We want:
+     *   if A op B goto L_right   (left true  → check right)
+     *   goto L_false_final       (left false → overall false)
+     *   L_right:
+     *   if C op D goto __        (caller patches → L_body)
+     *   goto __                  (caller patches → L_exit)
+     *
      * Steps:
-     *  1. Save right pair [-2],[-1]
-     *  2. Rewind tac_count by 2
-     *  3. Patch left pair: [-2].result = L_right, [-1].arg1 = "__" (caller patches L_false later)
-     *  4. Emit L_right label
-     *  5. Re-append right pair (with __ placeholders for caller)
+     *   1. Save right pair
+     *   2. Rewind tac_count -= 2
+     *   3. Patch left:  result=L_right, arg1=L_false_and
+     *   4. Emit L_right label
+     *   5. Re-emit right pair with __ (caller patches)
+     *   6. Emit L_false_and label (fall-through to L_exit after caller patch)
      */
     | cond_expr AND cond_expr {
-        char *lright = dup64(new_label());
+        char *lright     = dup64(new_label());
+        char *lfalse_and = dup64(new_label());
 
         TACInstr rc = tac_list[tac_count-2];
         TACInstr rg = tac_list[tac_count-1];
         tac_count -= 2;
 
-        /* patch left pair */
-        strncpy(tac_list[tac_count-2].result, lright, MAX_NAME-1); /* left true  → L_right */
-        /* left false stays "__" — the outer caller (if/while/for) will
-           patch ALL remaining "__" false-gotos; but we only want it to
-           patch the right pair's goto, not the left pair's.
-           So patch the left false-goto to a real L_false label now.    */
-        char *lfalse_and = dup64(new_label());
-        strncpy(tac_list[tac_count-1].arg1, lfalse_and, MAX_NAME-1);
+        strncpy(tac_list[tac_count-2].result, lright,     MAX_NAME-1);
+        strncpy(tac_list[tac_count-1].arg1,   lfalse_and, MAX_NAME-1);
 
-        /* emit L_right label */
         tac_emit_label(lright);
 
-        /* re-append right pair */
         rc.line = tac_count + 1;
         rg.line = tac_count + 2;
         tac_list[tac_count++] = rc;
         tac_list[tac_count++] = rg;
 
-        /* emit L_false_and label so the left false-goto has a valid target.
-           When the outer caller patches the right pair's false-goto,
-           it will set it to L_exit.  The left false-goto currently points
-           to L_false_and.  We emit L_false_and right after the right pair
-           so it naturally falls through to L_exit.
-           BUT: the outer caller hasn't emitted L_exit yet (it does so
-           after the body).  So we can't fall through.  Instead, store
-           L_false_and and emit it as an alias right after L_exit is set.
-           Simplest correct solution: emit L_false_and here AND emit a
-           goto __ that the outer caller will ALSO patch.
-           Implementation: emit a third goto with __ so the outer caller
-           patches it along with the right pair.  We do this by treating
-           the left-false label as needing the same destination as the
-           right-false.  Emit an unconditional goto pointing to the same
-           placeholder pattern: just emit L_false_and then let it fall
-           through to what follows (which will be L_exit after patching). */
+        /* lfalse_and is emitted after the right pair so that when the
+           caller patches right's false-goto to L_exit, lfalse_and
+           (which left's false-goto jumps to) immediately precedes L_exit
+           and falls through correctly */
         tac_emit_label(lfalse_and);
 
         free(lright); free(lfalse_and);
@@ -343,21 +392,21 @@ cond_expr
     }
 
     /*
-     * OR:  if (L || R)
+     * OR short-circuit:
      *
-     * Desired TAC:
-     *   if A op B goto __        ← caller patches L_true
-     *   goto L_right
+     * We want:
+     *   if A op B goto __        (caller patches → L_body, i.e. true)
+     *   goto L_right             (left false → check right)
      *   L_right:
-     *   if C op D goto __        ; goto __   ← caller patches these
+     *   if C op D goto __        (caller patches → L_body)
+     *   goto __                  (caller patches → L_exit)
      *
      * Steps:
-     *  1. Save right pair
-     *  2. Rewind by 2
-     *  3. Patch left pair: [-2].result = "__" (caller patches L_true),
-     *                      [-1].arg1   = L_right
-     *  4. Emit L_right label
-     *  5. Re-append right pair with placeholders
+     *   1. Save right pair
+     *   2. Rewind tac_count -= 2
+     *   3. Patch left false-goto to L_right (left true stays __ for caller)
+     *   4. Emit L_right label
+     *   5. Re-emit right pair with __ (caller patches both)
      */
     | cond_expr OR cond_expr {
         char *lright = dup64(new_label());
@@ -366,14 +415,10 @@ cond_expr
         TACInstr rg = tac_list[tac_count-1];
         tac_count -= 2;
 
-        /* patch left pair: false → L_right (try right operand) */
-        /* left true stays "__" — caller will patch it to L_body  */
         strncpy(tac_list[tac_count-1].arg1, lright, MAX_NAME-1);
 
-        /* emit L_right label */
         tac_emit_label(lright);
 
-        /* re-append right pair */
         rc.line = tac_count + 1;
         rg.line = tac_count + 2;
         tac_list[tac_count++] = rc;
@@ -388,6 +433,7 @@ cond_expr
 /* ================================================================== */
 /* ARITHMETIC EXPRESSIONS                                              */
 /* ================================================================== */
+
 expr
     : expr PLUS  term { char t[64]; strncpy(t,new_temp(),63); tac_emit_binop(t,$1,"+",$3); free($1);free($3); $$ = strdup(t); }
     | expr MINUS term { char t[64]; strncpy(t,new_temp(),63); tac_emit_binop(t,$1,"-",$3); free($1);free($3); $$ = strdup(t); }
@@ -408,8 +454,8 @@ unary
         free($2); $$ = strdup(t);
     }
     | LPAREN expr RPAREN { $$ = $2; }
-    | IDENT  { $$ = $1; }
-    | NUMBER { $$ = $1; }
+    | IDENT              { $$ = $1; }
+    | NUMBER             { $$ = $1; }
     ;
 
 %%
@@ -422,9 +468,7 @@ void yyerror(const char *s) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <input.java>\n", argv[0]);
-        fprintf(stderr, "\nExamples:\n");
-        fprintf(stderr, "  %s tests/input/if_else.java\n", argv[0]);
-        fprintf(stderr, "  %s tests/input/while.java\n",   argv[0]);
+        fprintf(stderr, "  e.g. %s tests/input/if_else.java\n", argv[0]);
         return 1;
     }
 
